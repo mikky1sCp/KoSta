@@ -179,6 +179,10 @@ and 10 per 15 minutes per account (so a distributed password brute-force against
 one phone number is throttled too), registrations to 5 per hour per IP and
 WebSocket messages to 10 per second per user. MTProto frames are capped at
 1 MiB, message text at 4096 characters.
+The in-memory session cache is a real LRU capped at 10 000 sessions: counters of
+an evicted session are written to SQLite first, and the hourly cleanup also drops
+sessions idle for over an hour, so a long stream of handshakes cannot grow the
+process memory without bound.
 Abandoned sessions (completed handshakes that never signed up) are purged after
 an hour, and sessions idle for more than 30 days are removed by an hourly cleanup
 task.

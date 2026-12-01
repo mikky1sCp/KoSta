@@ -1,7 +1,8 @@
-//! Отдельный listener MTProto 2.0 (по умолчанию `127.0.0.1:8082`).
+//! Listener MTProto 2.0 (по умолчанию `127.0.0.1:8080`, см. `config.toml`).
 //!
-//! Легаси-протокол продолжает жить на своём порту до этапа 6; этот модуль его
-//! не трогает и не импортирует легаси-сессии. Web-API/WS тоже не задействован.
+//! Это единственный бинарный протокол сервера: легаси-слой удалён на этапе 6
+//! миграции (см. `docs/mtproto-migration.md`). Web-API/WS живут отдельно и
+//! этот модуль их не задействует.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -65,15 +66,21 @@ pub async fn run_mtproto_server(
 
     let store = Arc::new(session::SessionStore::new(db.clone()));
 
-    // Чистим брошенные сессии MTProto 2.0 раз в час.
+    // Чистим брошенные сессии MTProto 2.0 раз в час: сначала в памяти (кэш
+    // обязан освобождать простаивающие записи, а не жить до потолка), затем в БД.
     {
         let cleanup_db = Arc::clone(&db);
+        let cleanup_store = Arc::clone(&store);
         tokio::spawn(async move {
             let anonymous_idle = Duration::from_secs(3600);
             let user_idle = Duration::from_secs(30 * 24 * 3600);
             let mut interval = tokio::time::interval(Duration::from_secs(3600));
             loop {
                 interval.tick().await;
+                let evicted = cleanup_store.purge_idle(session::CACHE_IDLE_TTL);
+                if evicted > 0 {
+                    info!("Evicted {} idle MTProto sessions from memory", evicted);
+                }
                 match cleanup_db.purge_stale_mtproto_sessions(
                     anonymous_idle.as_secs() as i64,
                     user_idle.as_secs() as i64,

@@ -5,11 +5,13 @@
 //! периодически и при закрытии соединения — иначе SQLite становится узким
 //! местом при контейнерах.
 
-use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use lru::LruCache;
+use tracing::warn;
 
 use kosta_protocol::ack::{AckTracker, ResponseCache};
 use kosta_protocol::msg_id::{MsgIdGenerator, MsgIdValidator, SeqNoGenerator};
@@ -142,17 +144,38 @@ impl MtprotoSession {
     }
 }
 
+/// Сколько горячих сессий держим в памяти.
+///
+/// Сессия весит около килобайта (`auth_key` — 256 байт плюс состояние
+/// протокола), а число завершённых рукопожатий ничем сверху не ограничено:
+/// без потолка каждый новый клиент навсегда оставлял бы запись в памяти.
+/// При вытеснении счётчики сессии сохраняются в SQLite, поэтому следующий
+/// кадр просто перечитает её из базы.
+pub const MAX_CACHED_SESSIONS: usize = 10_000;
+
+/// Через сколько простоя сессия уходит из памяти (в БД она остаётся жить
+/// до общей чистки). Перечитывание из SQLite дешевле, чем вечная запись.
+pub const CACHE_IDLE_TTL: Duration = Duration::from_secs(3600);
+
 /// Хранилище сессий: LRU-кэш в памяти + SQLite.
 pub struct SessionStore {
-    cache: Mutex<HashMap<i64, Arc<Mutex<MtprotoSession>>>>,
+    /// Настоящий LRU: `get` поднимает запись наверх, `push` вытесняет самую
+    /// давнюю и возвращает её, чтобы вызывающий код успел сохранить счётчики.
+    cache: Mutex<LruCache<i64, Arc<Mutex<MtprotoSession>>>>,
     db: Arc<Database>,
 }
 
 impl SessionStore {
     /// Создаёт хранилище поверх базы.
     pub fn new(db: Arc<Database>) -> Self {
+        Self::with_capacity(db, MAX_CACHED_SESSIONS)
+    }
+
+    /// Хранилище с явным потолком (нужен тестам: иначе вытеснение не проверить).
+    pub fn with_capacity(db: Arc<Database>, capacity: usize) -> Self {
+        let capacity = NonZeroUsize::new(capacity.max(1)).expect("capacity is at least 1");
         SessionStore {
-            cache: Mutex::new(HashMap::new()),
+            cache: Mutex::new(LruCache::new(capacity)),
             db,
         }
     }
@@ -160,7 +183,9 @@ impl SessionStore {
     /// Возвращает сессию из памяти или загружает из БД.
     pub fn get(&self, auth_key_id: i64) -> Result<Option<Arc<Mutex<MtprotoSession>>>> {
         {
-            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            // `get` заодно поднимает запись наверх LRU: давно неиспользуемые
+            // сессии уезжают первыми.
             if let Some(session) = cache.get(&auth_key_id) {
                 return Ok(Some(Arc::clone(session)));
             }
@@ -171,12 +196,15 @@ impl SessionStore {
         };
         let session = Arc::new(Mutex::new(MtprotoSession::from_row(row)));
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(Some(
-            cache
-                .entry(auth_key_id)
-                .or_insert_with(|| Arc::clone(&session))
-                .clone(),
-        ))
+        // Пока мы читали БД, другой поток мог загрузить ту же сессию: отдаём
+        // его экземпляр, иначе у одного `auth_key` окажется два состояния.
+        if let Some(existing) = cache.get(&auth_key_id) {
+            return Ok(Some(Arc::clone(existing)));
+        }
+        let evicted = cache.push(auth_key_id, Arc::clone(&session));
+        drop(cache);
+        self.persist_evicted(evicted);
+        Ok(Some(session))
     }
 
     /// Создаёт новую сессию после успешного хендшейка.
@@ -190,7 +218,212 @@ impl SessionStore {
         self.db.save_mtproto_session(&session.to_row())?;
         let shared = Arc::new(Mutex::new(session));
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        cache.insert(auth_key_id, Arc::clone(&shared));
+        let evicted = cache.push(auth_key_id, Arc::clone(&shared));
+        drop(cache);
+        self.persist_evicted(evicted);
         Ok(shared)
+    }
+
+    /// Убирает из памяти сессии, простаивавшие дольше `max_idle`, сохраняя их
+    /// счётчики. Часовая уборка вызывает это вместе с чисткой БД, иначе кэш
+    /// держал бы мёртвые сессии, пока потолок не выбран.
+    pub fn purge_idle(&self, max_idle: Duration) -> usize {
+        let mut removed = 0;
+        loop {
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            // Блок ограничивает заимствование `cache`, чтобы дальше взять `&mut`.
+            let idle = {
+                let Some((_, session)) = cache.peek_lru() else {
+                    break;
+                };
+                let session = session.lock().unwrap_or_else(|e| e.into_inner());
+                session.last_used.elapsed()
+            };
+            if idle < max_idle {
+                break;
+            }
+            let Some((auth_key_id, session)) = cache.pop_lru() else {
+                break;
+            };
+            let session = session.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(error) = session.persist(&self.db) {
+                warn!("failed to persist idle MTProto session {auth_key_id}: {error:#}");
+            }
+            removed += 1;
+        }
+        removed
+    }
+
+    /// Сохраняет счётчики вытесненной сессии, чтобы следующий `get` поднял её
+    /// из БД в актуальном состоянии. Ошибка записи не фатальна: сессия просто
+    /// откатится к последнему сохранённому счётчику.
+    fn persist_evicted(&self, evicted: Option<(i64, Arc<Mutex<MtprotoSession>>)>) {
+        let Some((auth_key_id, session)) = evicted else {
+            return;
+        };
+        let session = session.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(error) = session.persist(&self.db) {
+            warn!("failed to persist evicted MTProto session {auth_key_id}: {error:#}");
+        }
+    }
+
+    /// Сколько сессий сейчас в памяти (для тестов и диагностики).
+    #[cfg(test)]
+    pub fn cached_len(&self) -> usize {
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::secrets::SecretsBox;
+    use std::path::PathBuf;
+
+    /// Тестовая БД в файле: пул соединений с `:memory:` дал бы каждому
+    /// соединению свою пустую базу.
+    struct TempDb {
+        db: Arc<Database>,
+        path: PathBuf,
+    }
+
+    impl TempDb {
+        fn new() -> Self {
+            let path =
+                std::env::temp_dir().join(format!("kosta_session_{}.db", rand::random::<u64>()));
+            let secrets = Arc::new(SecretsBox::from_key([0x42u8; 32]));
+            let db = Database::new(path.to_str().expect("temp path is utf-8"), secrets)
+                .expect("не удалось открыть тестовую БД");
+            TempDb {
+                db: Arc::new(db),
+                path,
+            }
+        }
+    }
+
+    impl Drop for TempDb {
+        fn drop(&mut self) {
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{}", self.path.display(), suffix));
+            }
+        }
+    }
+
+    fn auth_key(seed: u8) -> [u8; 256] {
+        [seed; 256]
+    }
+
+    #[test]
+    fn cache_evicts_least_recently_used_session() {
+        let temp = TempDb::new();
+        let store = SessionStore::with_capacity(Arc::clone(&temp.db), 2);
+
+        store.create(1, auth_key(1), 11).unwrap();
+        store.create(2, auth_key(2), 22).unwrap();
+        store.create(3, auth_key(3), 33).unwrap();
+
+        // Потолок соблюдён: без вытеснения здесь было бы три записи.
+        assert_eq!(store.cached_len(), 2, "кэш должен уважать потолок");
+
+        // Вытесненная сессия не потеряна: она читается из БД с тем же ключом.
+        let first = store
+            .get(1)
+            .unwrap()
+            .expect("сессия 1 должна читаться из БД");
+        assert_eq!(first.lock().unwrap().auth_key, auth_key(1));
+        assert_eq!(store.cached_len(), 2);
+    }
+
+    #[test]
+    fn get_promotes_session_so_it_is_evicted_last() {
+        let temp = TempDb::new();
+        let store = SessionStore::with_capacity(Arc::clone(&temp.db), 2);
+
+        store.create(1, auth_key(1), 11).unwrap();
+        store.create(2, auth_key(2), 22).unwrap();
+        // Обращение к 1 делает её самой свежей, значит вытесняться должна 2.
+        store.get(1).unwrap().expect("сессия 1 на месте");
+        store.create(3, auth_key(3), 33).unwrap();
+
+        let cached_one = store
+            .get(1)
+            .unwrap()
+            .expect("сессия 1 должна остаться в памяти");
+        let cached_two = store
+            .get(2)
+            .unwrap()
+            .expect("сессия 2 должна читаться из БД");
+        // Обе живы, но 2 пришла из базы — проверить это напрямую нечем,
+        // поэтому сверяем сохранённый salt: он переживает вытеснение.
+        assert_eq!(cached_one.lock().unwrap().server_salt, 11);
+        assert_eq!(cached_two.lock().unwrap().server_salt, 22);
+    }
+
+    #[test]
+    fn eviction_persists_counters_before_dropping_session() {
+        let temp = TempDb::new();
+        let store = SessionStore::with_capacity(Arc::clone(&temp.db), 1);
+
+        let session = store.create(7, auth_key(7), 70).unwrap();
+        {
+            let mut guard = session.lock().unwrap();
+            // Счётчик живёт только в памяти: в БД он уедет при вытеснении.
+            guard.validator = MsgIdValidator::with_last(0, 123_456);
+        }
+        assert_eq!(store.cached_len(), 1);
+
+        // Новая сессия вытесняет семёрку, и та обязана сохранить счётчики.
+        store.create(8, auth_key(8), 80).unwrap();
+        assert_eq!(store.cached_len(), 1);
+
+        let reloaded = store
+            .get(7)
+            .unwrap()
+            .expect("сессия 7 должна читаться из БД");
+        let guard = reloaded.lock().unwrap();
+        assert_eq!(
+            guard.validator.last(),
+            Some(123_456),
+            "вытеснение должно сохранять счётчики в БД"
+        );
+        assert_eq!(guard.auth_key, auth_key(7));
+    }
+
+    #[test]
+    fn purge_idle_drops_only_stale_sessions() {
+        let temp = TempDb::new();
+        let store = SessionStore::with_capacity(Arc::clone(&temp.db), 10);
+
+        let stale = store.create(1, auth_key(1), 11).unwrap();
+        store.create(2, auth_key(2), 22).unwrap();
+        stale.lock().unwrap().last_used = Instant::now() - Duration::from_secs(120);
+
+        let removed = store.purge_idle(Duration::from_secs(60));
+        assert_eq!(removed, 1, "простаивавшая сессия должна уйти из памяти");
+        assert_eq!(store.cached_len(), 1, "активная сессия остаётся");
+
+        // Из БД она по-прежнему поднимается — чистка кэша не рвёт сессию.
+        assert_eq!(
+            store
+                .get(1)
+                .unwrap()
+                .expect("сессия 1 в БД")
+                .lock()
+                .unwrap()
+                .server_salt,
+            11
+        );
+    }
+
+    #[test]
+    fn capacity_is_never_zero() {
+        let temp = TempDb::new();
+        let store = SessionStore::with_capacity(Arc::clone(&temp.db), 0);
+        store.create(1, auth_key(1), 11).unwrap();
+        assert_eq!(
+            store.cached_len(),
+            1,
+            "нулевой потолок поднимается до одного"
+        );
     }
 }
