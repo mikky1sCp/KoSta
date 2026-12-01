@@ -72,6 +72,18 @@ The UI lives in `web-ui/src` (React + TypeScript + Tailwind v4). `npm run build`
 produces `web-ui/dist`, which is what the Rust server serves. The API/WebSocket
 contract is described in [docs/web-api.md](docs/web-api.md).
 
+State is split by domain under `web-ui/src/state/`: `useSession` (вход, выход,
+истечение токена), `useChats` (список, непрочитанные, личное состояние чатов),
+`useMessages` (история, отправка, правка, реакции, закрепление), `useTyping`
+(индикатор набора) и `useRealtime` (WebSocket и разбор событий). `useMessenger`
+собирает их вместе и отдаёт готовые пропсы, поэтому `App.tsx` — только
+разметка; чистые преобразования списков лежат в `state/helpers.ts`.
+
+`npm run smoke` проверяет, что приложение рендерится (экран входа и оболочка с
+восстановленной сессией) без браузера: Vite собирает `<App />` и прогоняет его
+через `react-dom/server`. Это дешёвая регресс-защита на связывание модулей
+состояния — то, чего не видит `tsc`.
+
 UI features: login/registration, profile with display name, public `@username` and
 avatar, chat list with search and unread badges, chat management (pin, mute for
 1 h/8 h/forever, archive, mark as unread, delete/leave), private chats and groups,

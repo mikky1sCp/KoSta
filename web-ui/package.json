@@ -8,6 +8,7 @@
     "dev": "vite --configLoader native",
     "build": "tsc --noEmit && vite build --configLoader native",
     "typecheck": "tsc --noEmit",
+    "smoke": "node .smoke/run.mjs",
     "preview": "vite preview --configLoader native"
   },
   "dependencies": {

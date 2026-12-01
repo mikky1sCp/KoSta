@@ -11,6 +11,8 @@ node_modules/
 .npm-cache/
 web-ui/dist/
 web-ui/.vite/
+# Сборка smoke-проверки рендера (web-ui/.smoke)
+web-ui/.smoke/out/
 
 # Загруженные пользователями файлы
 /media/
